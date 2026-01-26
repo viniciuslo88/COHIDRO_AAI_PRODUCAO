@@ -1,5 +1,9 @@
-<?php require_once __DIR__ . "/partials/header.php"; ?>
-<?php require_once __DIR__ . "/partials/topbar.php"; ?>
+<?php require_once __DIR__ . "/partials/header.php";
+require_once __DIR__ . "/partials/topbar.php"; ?>
+<!--require_once __DIR__ . '/php/sso_guard.php';
+$u = sso_require_login('aai');
+-->
+
 
 <?php
 require_once __DIR__ . "/php/conn.php";

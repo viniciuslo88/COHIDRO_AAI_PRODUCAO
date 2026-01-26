@@ -142,46 +142,70 @@ $semanas = [
 ];
 
 /* ==============================
-   Semanas já enviadas (para ocultar/ marcar pendentes)
+   Semanas já enviadas
+   - $enviadas_map: para checar intervalo exato
+   - $intervalos_enviados: para checar qualquer sobreposição
 ============================== */
-$enviadas = [];
+$enviadas_map        = [];
+$intervalos_enviados = [];
+
 $q = $conn->prepare("SELECT data_inicial, data_final FROM acompanhamento_atividades WHERE cpf = ?");
 $q->bind_param("s", $cpf_raw);
 $q->execute();
 $r = $q->get_result();
-while ($row = $r->fetch_assoc()) {
-  $key = ($row['data_inicial'] ?? '') . '|' . ($row['data_final'] ?? '');
-  if ($key !== '|') $enviadas[$key] = true;
+while ($env = $r->fetch_assoc()) {
+  $di = $env['data_inicial'] ?? '';
+  $df = $env['data_final'] ?? '';
+  if ($di && $df) {
+    $key = $di . '|' . $df;
+    $enviadas_map[$key] = true;
+    $intervalos_enviados[] = [
+      'ini' => $di,
+      'fim' => $df,
+    ];
+  }
 }
 $q->close();
+
+/**
+ * Verifica se um intervalo [ini, fim] está coberto por
+ * ALGUM envio existente — agora considerando SOBREPOSIÇÃO.
+ *
+ * Regra: se [e_ini, e_fim] intersecta [ini, fim], consideramos coberto.
+ * Isso resolve casos em que o colaborador enviou um período que não
+ * bate 100% com o nosso cálculo de semana, mas já está atendido.
+ */
+if (!function_exists('intervalo_coberto')) {
+  function intervalo_coberto(string $ini, string $fim, array $intervalos): bool {
+    foreach ($intervalos as $iv) {
+      $e_ini = $iv['ini'] ?? '';
+      $e_fim = $iv['fim'] ?? '';
+      if ($e_ini === '' || $e_fim === '') continue;
+
+      // Qualquer sobreposição entre [e_ini, e_fim] e [ini, fim]
+      if ($e_ini <= $fim && $e_fim >= $ini) {
+        return true;
+      }
+    }
+    return false;
+  }
+}
 
 /* ==============================
    Anotar nos 3 cards quais semanas já foram enviadas
 ============================== */
 if (!empty($semanas)) {
   foreach ($semanas as &$s) {
-    $key = ($s['range']['inicio'] ?? '') . '|' . ($s['range']['fim'] ?? '');
-    $s['enviada'] = isset($enviadas[$key]);
+    $ini = $s['range']['inicio'] ?? '';
+    $fim = $s['range']['fim']    ?? '';
+    $key = $ini . '|' . $fim;
+
+    // Enviado se:
+    // - existe um registro exatamente com [ini, fim], OU
+    // - existe qualquer envio que sobreponha esse intervalo
+    $s['enviada'] = isset($enviadas_map[$key]) || intervalo_coberto($ini, $fim, $intervalos_enviados);
   }
   unset($s);
-}
-
-/**
- * Verifica se um intervalo [ini, fim] já está coberto por algum envio existente.
- */
-if (!function_exists('intervalo_coberto')) {
-  function intervalo_coberto(string $ini, string $fim, array $enviadas): bool {
-    foreach ($enviadas as $k => $_) {
-      if (strpos($k, '|') === false) continue;
-      list($e_ini, $e_fim) = explode('|', $k, 2);
-      if ($e_ini === '' || $e_fim === '') continue;
-
-      if ($e_ini <= $ini && $e_fim >= $fim) {
-        return true;
-      }
-    }
-    return false;
-  }
 }
 
 /* ==============================
@@ -205,7 +229,7 @@ if ($data_inicio_dt) {
   $ini_1 = $data_inicio_dt->format('Y-m-d');
   $fim_1 = (clone $sab_inicio)->modify('+6 days')->format('Y-m-d');
 
-  if (!intervalo_coberto($ini_1, $fim_1, $enviadas)) {
+  if (!intervalo_coberto($ini_1, $fim_1, $intervalos_enviados)) {
     $pendentes[] = [
       'inicio'    => $ini_1,
       'fim'       => $fim_1,
@@ -221,7 +245,7 @@ if ($data_inicio_dt) {
     $ini = $cursor->format('Y-m-d');
     $fim = (clone $cursor)->modify('+6 days')->format('Y-m-d');
 
-    if (!intervalo_coberto($ini, $fim, $enviadas)) {
+    if (!intervalo_coberto($ini, $fim, $intervalos_enviados)) {
       $pendentes[] = [
         'inicio'    => $ini,
         'fim'       => $fim,
@@ -240,7 +264,7 @@ if ($data_inicio_dt) {
     $ini = $wk['inicio'];
     $fim = $wk['fim'];
 
-    if (!intervalo_coberto($ini, $fim, $enviadas)) {
+    if (!intervalo_coberto($ini, $fim, $intervalos_enviados)) {
       $pendentes[] = [
         'inicio'    => $ini,
         'fim'       => $fim,
@@ -318,21 +342,118 @@ if (!empty($meus_relatorios)) {
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
   <title>Acompanhamento de Atividades</title>
   <script src="https://cdn.tailwindcss.com"></script>
-  <style>
-    body{font-family:'Inter',sans-serif;}
-    .modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:60;}
-    .modal.show{display:block;}
-    /* Slide-over (painel do botão flutuante) */
-    .sheet{position:fixed;inset:0;z-index:70;display:none;}
-    .sheet.show{display:block;}
-    .sheet-panel{position:absolute;top:0;left:0;height:100%;width:100%;max-width:420px;background:#fff;box-shadow:0 10px 30px rgba(0,0,0,.18);transform:translateX(100%);transition:transform .25s ease;}
-    .sheet.show .sheet-panel{transform:translateX(0);}
-    /* LGPD modal por cima de tudo */
-    .modal-lgpd{z-index:90;}
-    .no-scroll{overflow:hidden;}
-  </style>
+   
+    <style>
+      body{font-family:'Inter',sans-serif;}
+    
+      /* MODAIS (ver/editar) — acima do TOPBAR (z-[80]) */
+      .modal{
+        display:none;
+        position:fixed;
+        inset:0;
+        background:rgba(0,0,0,.45);
+        z-index:120; /* > 80 */
+      }
+      .modal.show{display:block;}
+    
+      /* (Opcional) abre abaixo do topbar, sem “cortar” */
+      .modal .mx-auto{
+        padding-top: 96px; /* ajuste fino: 80~120 */
+      }
+    
+      /* Slide-over (Meus Relatórios) — também acima do TOPBAR */
+      .sheet{position:fixed;inset:0;z-index:110;display:none;}
+      .sheet.show{display:block;}
+    
+      /* Backdrop do sheet (fica abaixo do painel) */
+      .sheet-backdrop{
+        position:absolute;
+        inset:0;
+        background:rgba(0,0,0,.40);
+        z-index:0;
+      }
+    
+      /* Painel acima do backdrop */
+      .sheet-panel{
+        position:absolute;
+        top:0;
+        left:0;
+        height:100%;
+        width:100%;
+        max-width:420px;
+        background:#fff;
+        box-shadow:0 10px 30px rgba(0,0,0,.18);
+        transform:translateX(100%);
+        transition:transform .25s ease;
+        z-index:1;
+      }
+      .sheet.show .sheet-panel{transform:translateX(0);}
+    
+      /* LGPD modal por cima de tudo */
+      .modal-lgpd{z-index:200;}
+      .no-scroll{overflow:hidden;}
+    </style>
+
 </head>
-<body class="bg-gray-100 min-h-screen p-6">
+<body class="bg-gray-100 min-h-screen p-6 pt-24">
+  
+<!-- TOPBAR -->
+<header class="fixed top-0 left-0 right-0 z-[80]">
+  <div class="mx-auto max-w-3xl px-4 sm:px-6 py-4">
+    <div class="flex items-center justify-between rounded-2xl bg-white/95 backdrop-blur shadow-lg ring-1 ring-black/5 px-4 py-3">
+      <div class="flex items-center gap-3 min-w-0">
+        <img src="/logo_emop_cohidro.jpg" alt="COHIDRO / EMOP"
+             class="h-9 w-9 sm:h-10 sm:w-10 rounded-lg bg-white p-1 shadow object-contain">
+
+        <div class="min-w-0">
+          <!-- Linha 1: sempre -->
+          <div class="text-sm font-semibold text-gray-800 truncate">
+            <?= htmlspecialchars($nome, ENT_QUOTES, 'UTF-8') ?>
+          </div>
+
+          <!-- Linha 2: só >= sm -->
+          <div class="hidden sm:block text-xs text-gray-500 truncate">
+            CPF <?= htmlspecialchars($cpf_fmt, ENT_QUOTES, 'UTF-8') ?> · <?= htmlspecialchars($diretoria, ENT_QUOTES, 'UTF-8') ?>
+          </div>
+        </div>
+      </div>
+
+      <!-- AÇÕES (Meus Relatórios + Sair) -->
+      <div class="flex items-center gap-2 sm:gap-3">
+        <!-- Meus Relatórios -->
+        <button
+          type="button"
+          id="btnRelatoriosTop"
+          onclick="toggleRelatorios()"
+          class="inline-flex items-center gap-2 rounded-xl bg-cyan-600 px-3 sm:px-4 py-2 text-sm font-semibold text-white shadow hover:bg-cyan-700 transition"
+          aria-controls="relatoriosSheet"
+          aria-expanded="false"
+          title="Meus Relatórios"
+        >
+          <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 opacity-90" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 17v-6m6 6V7m-9 4h12M5 7h14M5 17h14" />
+          </svg>
+          <span class="hidden sm:inline">Meus Relatórios</span>
+          <span class="ml-1 text-xs bg-white/20 rounded-full px-2 py-0.5">
+            <?php echo count($meus_relatorios); ?>
+          </span>
+        </button>
+
+        <!-- Sair -->
+        <a
+          href="/php/logout.php"
+          class="inline-flex items-center gap-2 rounded-xl bg-red-600 px-3 sm:px-4 py-2 text-sm font-semibold text-white shadow hover:bg-red-700 transition"
+          title="Sair e retornar ao SSO"
+        >
+          <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 17l5-5-5-5M15 12H3m12 9a2 2 0 002-2V5a2 2 0 00-2-2h-4" />
+          </svg>
+          <span class="hidden sm:inline">Sair</span>
+        </a>
+      </div>
+    </div>
+  </div>
+</header>
 
   <!-- MODAL LGPD (obrigatório) -->
   <div id="lgpdModal" class="modal modal-lgpd<?php echo $SHOW_LGPD_MODAL ? ' show' : ''; ?>" aria-hidden="<?php echo $SHOW_LGPD_MODAL ? 'false':'true'; ?>">
@@ -577,81 +698,84 @@ if (!empty($meus_relatorios)) {
     </div>
   </div>
 
-  <!-- BOTÃO FLUTUANTE: Meus Relatórios -->
-  <button
-    id="btnRelatorios"
-    onclick="abrirRelatorios()" 
-    class="fixed bottom-6 left-6 z-50 inline-flex items-center gap-2 px-4 py-3 rounded-full shadow-xl bg-cyan-600 hover:bg-cyan-700 text-white font-semibold"
-    aria-label="Abrir Meus Relatórios">
-    <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 opacity-90" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 17v-6m6 6V7m-9 4h12M5 7h14M5 17h14" />
-    </svg>
-    Meus Relatórios
-    <span class="ml-1 text-xs bg-white/20 rounded-full px-2 py-0.5"><?php echo count($meus_relatorios); ?></span>
-  </button>
-
-  <!-- PAINEL DESLIZANTE: Meus Relatórios -->
-  <div id="relatoriosSheet" class="sheet" aria-hidden="true">
-    <button class="absolute inset-0 bg-black/40" onclick="fecharRelatorios()" aria-label="Fechar"></button>
-    <div class="sheet-panel">
-      <div class="h-full flex flex-col">
-        <div class="px-5 py-4 border-b bg-white flex items-center justify-between">
-          <div>
-            <div class="text-lg font-semibold text-gray-800">Meus Relatórios</div>
-            <div class="text-xs text-gray-500"><?php echo count($meus_relatorios); ?> enviados</div>
+    <!-- PAINEL DESLIZANTE: Meus Relatórios -->
+    <div id="relatoriosSheet" class="sheet" aria-hidden="true">
+    
+      <!-- BACKDROP (fica abaixo do painel) -->
+      <button
+        type="button"
+        class="sheet-backdrop"
+        onclick="fecharRelatorios()"
+        aria-label="Fechar"
+      ></button>
+    
+      <div class="sheet-panel">
+        <div class="h-full flex flex-col">
+          <div class="px-5 py-4 border-b bg-white flex items-center justify-between">
+            <div>
+              <div class="text-lg font-semibold text-gray-800">Meus Relatórios</div>
+              <div class="text-xs text-gray-500"><?php echo count($meus_relatorios); ?> enviados</div>
+            </div>
+    
+            <!-- X (garante clique acima do backdrop) -->
+            <button
+              type="button"
+              class="text-gray-500 hover:text-gray-700 relative z-10"
+              onclick="fecharRelatorios()"
+              title="Fechar"
+            >✕</button>
           </div>
-          <button class="text-gray-500 hover:text-gray-700" onclick="fecharRelatorios()" title="Fechar">✕</button>
-        </div>
-        <div class="flex-1 overflow-auto px-5 py-3">
-          <?php if (empty($meus_relatorios)): ?>
-            <p class="text-sm text-gray-500">Você ainda não enviou relatórios.</p>
-          <?php else: ?>
-            <ul class="divide-y divide-gray-200">
-              <?php foreach ($meus_relatorios as $i => $rec): 
-                $id = (int)$rec['id'];
-                $di = htmlspecialchars($rec['data_inicial']);
-                $df = htmlspecialchars($rec['data_final']);
-                $enviado_txt = $rec['data_registro'] ? (new DateTime($rec['data_registro']))->format('d/m/Y H:i') : '-';
-                $is_last = ($id === $ultimo_id);
-                $can_edit = ($is_last && $pode_editar_ultimo);
-              ?>
-              <li class="py-3 flex items-start justify-between gap-3">
-                <div>
-                  <div class="text-sm font-medium text-gray-800">
-                    <?php echo date('d/m/Y', strtotime($di)); ?> → <?php echo date('d/m/Y', strtotime($df)); ?>
-                  </div>
-                  <div class="text-xs text-gray-500">Enviado: <?php echo $enviado_txt; ?></div>
-                  <?php if ($is_last && $can_edit): ?>
-                    <div class="mt-0.5">
-                      <span class="inline-block text-[10px] px-2 py-0.5 rounded-full 
-                        bg-emerald-100 text-emerald-700 border border-emerald-200">
-                        Último envio (editável até 24h)
-                      </span>
+    
+          <div class="flex-1 overflow-auto px-5 py-3">
+            <?php if (empty($meus_relatorios)): ?>
+              <p class="text-sm text-gray-500">Você ainda não enviou relatórios.</p>
+            <?php else: ?>
+              <ul class="divide-y divide-gray-200">
+                <?php foreach ($meus_relatorios as $i => $rec):
+                  $id = (int)$rec['id'];
+                  $di = htmlspecialchars($rec['data_inicial']);
+                  $df = htmlspecialchars($rec['data_final']);
+                  $enviado_txt = $rec['data_registro'] ? (new DateTime($rec['data_registro']))->format('d/m/Y H:i') : '-';
+                  $is_last = ($id === $ultimo_id);
+                  $can_edit = ($is_last && $pode_editar_ultimo);
+                ?>
+                <li class="py-3 flex items-start justify-between gap-3">
+                  <div>
+                    <div class="text-sm font-medium text-gray-800">
+                      <?php echo date('d/m/Y', strtotime($di)); ?> → <?php echo date('d/m/Y', strtotime($df)); ?>
                     </div>
-                  <?php endif; ?>
-                </div>
-                <div class="flex items-center gap-2 shrink-0">
-                  <button type="button"
-                    class="text-blue-600 hover:text-blue-800 text-sm font-semibold"
-                    onclick="abrirModalVer(<?php echo $id; ?>)">
-                    Ver
-                  </button>
-                  <?php if ($can_edit): ?>
-                  <button type="button"
-                    class="text-amber-600 hover:text-amber-800 text-sm font-semibold"
-                    onclick="abrirModalVer(<?php echo $id; ?>, true)">
-                    Editar
-                  </button>
-                  <?php endif; ?>
-                </div>
-              </li>
-              <?php endforeach; ?>
-            </ul>
-          <?php endif; ?>
+                    <div class="text-xs text-gray-500">Enviado: <?php echo $enviado_txt; ?></div>
+                    <?php if ($is_last && $can_edit): ?>
+                      <div class="mt-0.5">
+                        <span class="inline-block text-[10px] px-2 py-0.5 rounded-full
+                          bg-emerald-100 text-emerald-700 border border-emerald-200">
+                          Último envio (editável até 24h)
+                        </span>
+                      </div>
+                    <?php endif; ?>
+                  </div>
+                  <div class="flex items-center gap-2 shrink-0">
+                    <button type="button"
+                      class="text-blue-600 hover:text-blue-800 text-sm font-semibold"
+                      onclick="abrirModalVer(<?php echo $id; ?>)">
+                      Ver
+                    </button>
+                    <?php if ($can_edit): ?>
+                    <button type="button"
+                      class="text-amber-600 hover:text-amber-800 text-sm font-semibold"
+                      onclick="abrirModalVer(<?php echo $id; ?>, true)">
+                      Editar
+                    </button>
+                    <?php endif; ?>
+                  </div>
+                </li>
+                <?php endforeach; ?>
+              </ul>
+            <?php endif; ?>
+          </div>
         </div>
       </div>
     </div>
-  </div>
 
   <!-- MODAL VER/EDITAR -->
   <div id="viewModal" class="modal" aria-hidden="true">
@@ -955,12 +1079,48 @@ if (!empty($meus_relatorios)) {
   }
 
   // ===== Sheet (Meus Relatórios) =====
-  function abrirRelatorios(){
-    document.getElementById('relatoriosSheet').classList.add('show');
-  }
-  function fecharRelatorios(){
-    document.getElementById('relatoriosSheet').classList.remove('show');
-  }
+    function isLgpdOpen(){
+      const lgpd = document.getElementById('lgpdModal');
+      return lgpd && lgpd.classList.contains('show');
+    }
+    
+    function setRelatoriosOpen(open){
+      const sheet = document.getElementById('relatoriosSheet');
+      const btn   = document.getElementById('btnRelatoriosTop');
+      if (!sheet) return;
+    
+      sheet.classList.toggle('show', !!open);
+      sheet.setAttribute('aria-hidden', open ? 'false' : 'true');
+    
+      if (btn){
+        btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      }
+    
+      // trava scroll apenas quando sheet aberto (sem atrapalhar LGPD)
+      if (open){
+        document.body.classList.add('no-scroll');
+      } else {
+        if (!isLgpdOpen()) document.body.classList.remove('no-scroll');
+      }
+    }
+    
+    function abrirRelatorios(){ setRelatoriosOpen(true); }
+    function fecharRelatorios(){ setRelatoriosOpen(false); }
+    
+    function toggleRelatorios(){
+      const sheet = document.getElementById('relatoriosSheet');
+      const open = sheet && sheet.classList.contains('show');
+      setRelatoriosOpen(!open);
+    }
+    
+    // Fechar no ESC
+    document.addEventListener('keydown', (e)=>{
+      if (e.key === 'Escape'){
+        const sheet = document.getElementById('relatoriosSheet');
+        if (sheet && sheet.classList.contains('show')) fecharRelatorios();
+      }
+    });
+
 </script>
 </body>
 </html>
